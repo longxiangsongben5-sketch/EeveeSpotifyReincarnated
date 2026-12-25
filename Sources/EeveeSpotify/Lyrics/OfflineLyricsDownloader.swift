@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(UIKit)
+import UIKit
+#endif
 #if canImport(EeveeSpotifyC)
 import EeveeSpotifyC
 #endif
@@ -28,6 +31,11 @@ final class EeveeOfflineLyricsDownloader: NSObject {
         var isRateLimitRetry = false
         /// Asks the selected provider again for a saved Genius fallback; keeps it otherwise.
         var recheck = false
+        /// F4 (design §4.10): the official response Spotify's plugin
+        /// request already carried, when this job serves one. It is
+        /// the cascade walk's base on the plugin path; batch jobs
+        /// have none and start from an empty base.
+        var officialBase: Lyrics?
         let metadataTimeout: TimeInterval
         let queuedAt = Date()
 
@@ -185,6 +193,7 @@ final class EeveeOfflineLyricsDownloader: NSObject {
             return
         }
         guard observers.isEmpty else { return }
+        LyricsNotFoundStore.shared.migrateDefiniteMisses()
         foreground.enteredBackground = { [weak self] in
             self?.flushCheckpoint()
             self?.writeKnownLibrary()
@@ -270,7 +279,32 @@ final class EeveeOfflineLyricsDownloader: NSObject {
             self.refreshStatisticsIfNeeded(invalidate: ids == nil)
         })
         EeveePixieObserveDownloadCompletion(UserDefaults.offlineLyricsEnabled)
+        #if canImport(UIKit)
+        observers.append(NotificationCenter.default.addObserver(
+            forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            guard UserDefaults.offlineLyricsEnabled else { return }
+            EeveePixieObserveDownloadCompletion(true)
+            self?.pollLibrary(reason: "app active")
+        })
+        #endif
+        let timer = Timer(timeInterval: 30, repeats: true) { [weak self] _ in self?.pollLibrary(reason: "periodic") }
+        RunLoop.main.add(timer, forMode: .common)
+        libraryPoll = timer
         if foreground.isActive { resumeForegroundWork() }
+    }
+
+    private var libraryPoll: Timer?
+    private var lastPoll = Date.distantPast
+
+    private func pollLibrary(reason: String) {
+        guard UserDefaults.offlineLyricsEnabled, UserDefaults.lyricsSource.isReplacingLyrics, foreground.isActive,
+              didRestoreAtLaunch, !scanningLibrary, cancelLibraryRead == nil, scheduledLibraryRead == nil,
+              pending.isEmpty, Date().timeIntervalSince(lastPoll) > 20 else { return }
+        lastPoll = Date()
+        EeveePixieObserveDownloadCompletion(true)
+        writeDebugLog("[Lyrics] checking downloads for missing lyrics (\(reason))")
+        scheduleInitialLibraryRead(delay: 0.2)
     }
 
     private var hasLyricsWork: Bool {
@@ -341,6 +375,7 @@ final class EeveeOfflineLyricsDownloader: NSObject {
 
     private func audioTrackDownloaded(_ id: String, at time: Date) {
         flushRemovals()
+        writeDebugLog("[Lyrics] audio download finished for \(id)")
         guard UserDefaults.offlineLyricsEnabled, time >= cancelledAt,
               time >= (removedAt[id] ?? .distantPast) else { return }
         requestedAt[id] = max(time, requestedAt[id] ?? .distantPast)
@@ -356,7 +391,7 @@ final class EeveeOfflineLyricsDownloader: NSObject {
             changed()
         }
         refreshForCurrentSource(downloadedIds: [id], observedAt: time, reason: "audio track completed",
-                                priority: .high, showsProgress: false, seenDownloaded: [id])
+                                priority: .high, showsProgress: false, seenDownloaded: [id], forceIds: [id])
     }
 
     /// A launch or re-enable covers tracks already on disk, saved texts, markers and
@@ -424,10 +459,10 @@ final class EeveeOfflineLyricsDownloader: NSObject {
             return
         }
         if case LyricsError.noSuchSong = error {
-            store.record(job.id, source: source)
+            store.retryLater(job.id, source: source, delay: LyricsNotFoundStore.missRetryDelay)
             NativeOfflineLyrics.shared.providerHasNoLyrics(trackId: job.id)
         } else if case OfflineLyricsFetchError.noMetadata = error {
-            store.record(job.id, source: source)
+            store.retryLater(job.id, source: source, delay: LyricsNotFoundStore.missRetryDelay)
         } else if error is ProviderRefusedError {
             return
         } else if case LyricsError.invalidSpicyKey = error {
@@ -446,7 +481,8 @@ final class EeveeOfflineLyricsDownloader: NSObject {
                                  reason: String = "provider refresh", priority: Operation.QueuePriority = .normal,
                                  userInitiated: Bool = false, showsProgress: Bool = true,
                                  includeStored: Bool = false, seenDownloaded: Set<String> = [],
-                                 rateLimitRetryIds: Set<String> = [], completion: (() -> Void)? = nil) {
+                                 rateLimitRetryIds: Set<String> = [], forceIds: Set<String> = [],
+                                 completion: (() -> Void)? = nil) {
         let source = UserDefaults.lyricsSource
         let options = UserDefaults.lyricsOptions.downloadOptions
         if userInitiated { cancelPending() }
@@ -470,7 +506,13 @@ final class EeveeOfflineLyricsDownloader: NSObject {
         }
         let notFound = outcomes.entries(source: source.rawValue)
         let due = userInitiated ? [] : outcomes.due(source: source.rawValue)
-        let waiting = userInitiated ? [] : outcomes.waiting(source: source.rawValue)
+        // Tracks whose retry delay has not elapsed are skipped for an explicit
+        // refresh too: they were asked moments ago (retryLater replaced the old
+        // permanent noSuchSong record), and re-asking them on every tap is the
+        // provider hammering the delay exists to prevent. Changing provider or
+        // options clears these keys in resetForLookupOptionsChange, so a real
+        // settings change is still a full re-ask.
+        let waiting = outcomes.waiting(source: source.rawValue)
         let checkStored = includeStored || downloadedIds == nil
         let candidatesFromLibrary = downloadedIds ?? (userInitiated ? knownDownloadedIds ?? [] : [])
         if userInitiated && knownDownloadedIds == nil { scheduleInitialLibraryRead() }
@@ -485,7 +527,8 @@ final class EeveeOfflineLyricsDownloader: NSObject {
             let candidates = candidatesFromLibrary.union(checkStored ? Set(store.savedTrackIds()).union(placeholders) : [])
             let retryable = store.automaticallyRetryableTrackIds(Array(candidates))
             let lacking = store.missingTrackIds(retryable, source: source.rawValue, options: options)
-            let missing = lacking.filter { !notFound.contains($0) && !waiting.contains($0) }
+            // A track that just finished downloading is always asked for, whatever an earlier attempt recorded.
+            let missing = lacking.filter { forceIds.contains($0) || (!notFound.contains($0) && !waiting.contains($0)) }
             let known = lacking.count - missing.count
             if known > 0 {
                 writeDebugLog("[Lyrics] \(reason): skipped \(known) tracks with a known result (no lyrics, or retry tomorrow)")
@@ -659,10 +702,17 @@ final class EeveeOfflineLyricsDownloader: NSObject {
 
     /// Spotify's offline-lyrics HTTP request joins a queued or running fetch
     /// for the same track. Its caller still has a bounded wait for the reply.
-    func lyricsForNativeDownload(trackId id: String, completion: @escaping (Result<Lyrics, Error>) -> Void) {
+    /// `officialLyrics` is the response the plugin request carried; with the
+    /// cascade on it becomes the download walk's base (design §4.10).
+    func lyricsForNativeDownload(trackId id: String, officialLyrics: Lyrics? = nil,
+                                 completion: @escaping (Result<Lyrics, Error>) -> Void) {
         DispatchQueue.main.async {
             let source = UserDefaults.lyricsSource
-            guard Self.trackId("spotify:track:\(id)") != nil, source.isReplacingLyrics, UserDefaults.offlineLyricsEnabled else {
+            // With the cascade on, the selection is not in effect (U2)
+            // and cannot gate the plugin path.
+            guard Self.trackId("spotify:track:\(id)") != nil,
+                  source.isReplacingLyrics || UserDefaults.lyricsCascade.enabled,
+                  UserDefaults.offlineLyricsEnabled else {
                 completion(.failure(URLError(.cancelled)))
                 return
             }
@@ -675,19 +725,21 @@ final class EeveeOfflineLyricsDownloader: NSObject {
                 return
             }
             self.submit(id: id, row: [:], source: source, options: UserDefaults.lyricsOptions.downloadOptions,
-                        priority: .veryHigh, metadataTimeout: 3, nativeCompletion: completion)
+                        priority: .veryHigh, metadataTimeout: 3, officialBase: officialLyrics,
+                        nativeCompletion: completion)
             self.changed()
         }
     }
 
     private func submit(id: String, row: [String: String], source: LyricsSource, options: LyricsOptions,
                         priority: Operation.QueuePriority, metadataTimeout: TimeInterval, tracksRefresh: Bool = false,
-                        isRateLimitRetry: Bool = false, recheck: Bool = false,
+                        isRateLimitRetry: Bool = false, recheck: Bool = false, officialBase: Lyrics? = nil,
                         completion: ((JobStatus) -> Void)? = nil, nativeCompletion: ((Result<Lyrics, Error>) -> Void)? = nil) {
         let revision = OfflineLyricsStore.shared.revision(trackId: id)
         let key = Job.key(source: source, id: id)
         let previous = pending[key]
         if let job = previous, job.revision == revision, job.options == options {
+            if job.officialBase == nil { job.officialBase = officialBase }
             if recheck { job.recheck = true }
             if tracksRefresh { trackRefresh(job) }
             if let completion { job.callbacks.append(completion) }
@@ -703,6 +755,7 @@ final class EeveeOfflineLyricsDownloader: NSObject {
         }
         let job = Job(id: id, revision: revision, source: source, options: options,
                       row: row, priority: priority, metadataTimeout: metadataTimeout)
+        job.officialBase = officialBase
         if let completion { job.callbacks.append(completion) }
         if let nativeCompletion { job.nativeCallbacks.append(nativeCompletion) }
         pending[key] = job
@@ -780,6 +833,19 @@ final class EeveeOfflineLyricsDownloader: NSObject {
         do { try foreground.whenActive(isCancelled: cancelled) }
         catch { return .cancelled }
         guard !store.automaticallyRetryableTrackIds([id]).isEmpty else { return .cancelled }
+        // F4 (design §4.10): with the cascade on, a saved cascade
+        // result is this track's confirmed result — the job is done
+        // without asking any provider again. An entry saved from a
+        // cut-short walk is the exception (audit D4): it is served
+        // to playback, but a download re-walks to fill its gaps.
+        if UserDefaults.lyricsCascade.enabled,
+           let entry = CascadeOffline.savedEntry(store: store, trackId: id, options: job.options,
+                                                 fingerprint: UserDefaults.lyricsModeFingerprint),
+           !CascadeOffline.isIncomplete(entry),
+           let cached = savedDisplayLyrics(entry) {
+            LyricsNotFoundStore.shared.succeeded(id, source: job.source.rawValue)
+            return .skipped(cached)
+        }
         if let entry = store.entry(trackId: id, source: job.source.rawValue, options: job.options),
            !(job.recheck && entry.fallbackReason != "none"), let cached = savedDisplayLyrics(entry) {
             LyricsNotFoundStore.shared.succeeded(id, source: job.source.rawValue)
@@ -799,7 +865,8 @@ final class EeveeOfflineLyricsDownloader: NSObject {
                 try foreground.whenNetworkAvailable(isCancelled: cancelled)
                 let lyrics = try downloadProviderLyrics(trackId: id, metadata: metadata,
                     metadataTimeout: job.metadataTimeout, expectedRevision: job.revision,
-                    foreground: foreground, recheck: job.recheck, isCancelled: cancelled)
+                    foreground: foreground, recheck: job.recheck, officialLyrics: job.officialBase,
+                    isCancelled: cancelled)
                 guard job.isWanted else { return .cancelled }
                 writeDebugLog("[Lyrics] offline lyrics ready for \(id)")
                 return .saved(lyrics)

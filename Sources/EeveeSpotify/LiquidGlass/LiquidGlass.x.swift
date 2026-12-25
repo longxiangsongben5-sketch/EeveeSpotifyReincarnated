@@ -1,9 +1,45 @@
 import EeveeSpotifyC
 import Foundation
 import Orion
+import UIKit
 
 enum LiquidGlass {
     static let launchOptions = UserDefaults.liquidGlassOptions
+
+    private static var activationObserver: NSObjectProtocol?
+
+    fileprivate static func resyncOnActivation() {
+        guard activationObserver == nil else { return }
+        activationObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main
+        ) { _ in
+            // If the stored options say glass is on but this launch
+            // activated without it (or the reverse), the hooks for
+            // the surfaces are simply not installed and no resync
+            // can bring the glass back until the next launch. Log
+            // the mismatch so one device log settles which side
+            // moved (2026-12-14 "glass sometimes disappears").
+            let current = UserDefaults.liquidGlassOptions
+            if current.enabled != launchOptions.enabled {
+                eeveeLog("[EeveeSpotify][Glass] Options mismatch: launch enabled=%@, stored enabled=%@ — glass state changes only on restart",
+                         launchOptions.enabled ? "true" : "false",
+                         current.enabled ? "true" : "false")
+            }
+            applyDefaults()
+            _ = EeveeSetMainInfoValue("UIDesignRequiresCompatibility", false as NSNumber)
+            func resync() {
+                NotificationCenter.default.post(name: .eeveeTabBarOptionsChanged, object: nil)
+                NotificationCenter.default.post(name: .eeveeNowPlayingBarOptionsChanged, object: nil)
+                // The lyrics card/page panes were not covered by
+                // the resync: their tint refresh rides this
+                // notification, so a card left untinted across a
+                // background/foreground cycle re-tints here too.
+                NotificationCenter.default.post(name: .eeveeLyricsColorsChanged, object: nil)
+            }
+            resync()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { resync() }
+        }
+    }
 
     private static let spotifyOverrideKey = "LiquidGlassOverride"
     private static let swiftUIOptOutKey = "com.apple.SwiftUI.IgnoreSolariumOptOut"
@@ -21,6 +57,7 @@ enum LiquidGlass {
 
     fileprivate static let glassFlags: [String: Any] = [
         "ios-reprise-liquid-glass-override.mode": "force_enabled",
+        "ios-navigationui-tabbar-impl.is_liquid_glass_tab_bar_enabled": true,
         "ios-reprise-liquid-glass-properties.context_menu_in_navigation_bar_enabled": true,
         "ios-album-albumfeatureproperties-impl.context_menu_in_navigation_bar_enabled": true,
         "ios-audiobookprerelease-prereleasepage-impl.context_menu_in_navigation_bar_enabled": true,
@@ -69,8 +106,12 @@ func activateLiquidGlass() {
     }
 
     activateNowPlayingBarConnect()
+    activateMiniPlayerPress()
     activatePlayerDeclutter()
+    activatePlayerMorph()
+    activateLockScreenArtwork()
     activateRoundedArtwork()
+    activateProgressThumb()
     if options.newPlayerDesign {
         RemoteFlags.shared.force(LiquidGlass.newPlayerFlags, by: "NewPlayer")
     }
@@ -89,6 +130,7 @@ func activateLiquidGlass() {
 
     LiquidGlass.applyDefaults()
     plist = EeveeSetMainInfoValue("UIDesignRequiresCompatibility", false as NSNumber) ? "patched" : "FAILED"
+    LiquidGlass.resyncOnActivation()
 
     var tabBar = false, nowPlaying = false
     if options.spotifyGlass {
@@ -97,11 +139,24 @@ func activateLiquidGlass() {
     }
     if options.tabBar {
         tabBar = activate(GlassTabBarGroup(), GlassTabBarViewHook.targetName, GlassTabBarContainerHook.targetName)
+        if tabBar {
+            EeveeSetLiquidGlassTabBarActive(true)
+            GlassTabBar.installEarlyLaunchHooks()
+        }
         add("tab bar", tabBar)
     }
     if options.nowPlayingBar {
         nowPlaying = activate(GlassNowPlayingBarGroup(), GlassNowPlayingBarContainerHook.targetName, GlassNowPlayingBarHook.targetName)
+        if nowPlaying {
+            EeveeSetLiquidGlassNowPlayingBarActive(true)
+            GlassNowPlayingBar.installAppearHook()
+        }
         add("now playing bar", nowPlaying)
+    }
+    add("sticky header", activate(GlassStickyHeaderGroup(), GlassStickyHeaderHook.targetName))
+    if options.statusBanner != false {
+        GlassStatusBannerState.floating = activate(GlassStatusBannerGroup(), GlassStatusBannerHook.targetName)
+        add("status banner", GlassStatusBannerState.floating)
     }
     if player.glassLyricsCard {
         add("lyrics card", activate(PlayerLyricsCardGroup(), PlayerLyricsCardHook.targetName, GlassLyricsPageHook.targetName))
@@ -121,6 +176,8 @@ func activateLiquidGlass() {
         }
     }
     if tabBar || nowPlaying {
+        add("dock collapse", activate(GlassDockCollapseGroup(), GlassDockScrollHook.targetName))
+        add("dock hit-test", activate(GlassDockHitTestGroup(), GlassDockWindowHitTestHook.targetName))
         add("transitions", activate(GlassTransitionGroup(), BarOverlayTransitionHook.targetName, CompactOverlayTransitionHook.targetName))
     }
 }

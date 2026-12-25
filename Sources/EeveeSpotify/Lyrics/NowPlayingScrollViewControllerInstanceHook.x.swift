@@ -2,12 +2,37 @@ import Orion
 import UIKit
 import ObjectiveC.runtime
 
-var statefulPlayer: StatefulPlayerImplementation?
-var backgroundViewModel: SPTNowPlayingBackgroundViewModel?
-var scrollDataSource: NowPlayingScrollDataSourceImplementation?
+private let nowPlayingRefLock = NSLock()
+private weak var _statefulPlayer: AnyObject?
+private weak var _backgroundViewModel: AnyObject?
+private weak var _scrollDataSource: AnyObject?
+private weak var _nowPlayingScrollViewController: AnyObject?
+private weak var _npvScrollViewController: AnyObject?
 
-var nowPlayingScrollViewController: NowPlayingScrollViewController?
-var npvScrollViewController: NPVScrollViewController?
+var statefulPlayer: StatefulPlayerImplementation? {
+    get { nowPlayingRefLock.lock(); defer { nowPlayingRefLock.unlock() }; return _statefulPlayer as? StatefulPlayerImplementation }
+    set { nowPlayingRefLock.lock(); defer { nowPlayingRefLock.unlock() }; _statefulPlayer = newValue as AnyObject? }
+}
+
+var backgroundViewModel: SPTNowPlayingBackgroundViewModel? {
+    get { nowPlayingRefLock.lock(); defer { nowPlayingRefLock.unlock() }; return _backgroundViewModel as? SPTNowPlayingBackgroundViewModel }
+    set { nowPlayingRefLock.lock(); defer { nowPlayingRefLock.unlock() }; _backgroundViewModel = newValue as AnyObject? }
+}
+
+var scrollDataSource: NowPlayingScrollDataSourceImplementation? {
+    get { nowPlayingRefLock.lock(); defer { nowPlayingRefLock.unlock() }; return _scrollDataSource as? NowPlayingScrollDataSourceImplementation }
+    set { nowPlayingRefLock.lock(); defer { nowPlayingRefLock.unlock() }; _scrollDataSource = newValue as AnyObject? }
+}
+
+var nowPlayingScrollViewController: NowPlayingScrollViewController? {
+    get { nowPlayingRefLock.lock(); defer { nowPlayingRefLock.unlock() }; return _nowPlayingScrollViewController as? NowPlayingScrollViewController }
+    set { nowPlayingRefLock.lock(); defer { nowPlayingRefLock.unlock() }; _nowPlayingScrollViewController = newValue as AnyObject? }
+}
+
+var npvScrollViewController: NPVScrollViewController? {
+    get { nowPlayingRefLock.lock(); defer { nowPlayingRefLock.unlock() }; return _npvScrollViewController as? NPVScrollViewController }
+    set { nowPlayingRefLock.lock(); defer { nowPlayingRefLock.unlock() }; _npvScrollViewController = newValue as AnyObject? }
+}
 
 // Purely introspective — enumerates method/ivar names via the ObjC runtime's
 // own reflection APIs and logs them. Never calls any of the selectors it
@@ -74,26 +99,53 @@ class LegacyNowPlayingPlatformSwiftServiceImplementationHook: ClassHook<NSObject
     static let targetName = "NowPlaying_PlatformImpl.NowPlayingPlatformSwiftServiceImplementation"
     
     func provideStatefulPlayer() -> StatefulPlayerImplementation {
-        statefulPlayer = orig.provideStatefulPlayer()
-        if !didDumpStatefulPlayer {
+        let player = orig.provideStatefulPlayer()
+        statefulPlayer = player
+        let shouldDump: Bool = {
+            nowPlayingRefLock.lock(); defer { nowPlayingRefLock.unlock() }
+            if didDumpStatefulPlayer { return false }
             didDumpStatefulPlayer = true
-            karaokeDumpClassMethods("statefulPlayer", of: statefulPlayer as AnyObject)
+            return true
+        }()
+        if shouldDump {
+            karaokeDumpClassMethods("statefulPlayer", of: player as AnyObject)
         }
-        return statefulPlayer!
+        return player
     }
 }
 
+struct StatefulPlayerCaptureGroup: HookGroup { }
+
+/// Spotify 9.2.6 dropped `provideStatefulPlayerWithFeatureIdentifier:` (the service is Swift-only now), and
+/// Orion's default error handler is `fatalError`, so hooking the missing method crashed Spotify at launch.
+/// The capture is optional (track metadata has other sources), so it is activated only where it exists.
+func activateStatefulPlayerCaptureIfAvailable() {
+    guard let cls = NSClassFromString(NowPlayingPlatformSwiftServiceImplementationHook.targetName),
+          class_getInstanceMethod(cls, NSSelectorFromString("provideStatefulPlayerWithFeatureIdentifier:")) != nil
+    else {
+        writeDebugLog("[Lyrics] provideStatefulPlayerWithFeatureIdentifier: is not available; skipping stateful player capture")
+        return
+    }
+    StatefulPlayerCaptureGroup().activate()
+}
+
 class NowPlayingPlatformSwiftServiceImplementationHook: ClassHook<NSObject> {
-    typealias Group = NonIOS14PremiumPatchingGroup
+    typealias Group = StatefulPlayerCaptureGroup
     static let targetName = "NowPlaying_PlatformImpl.NowPlayingPlatformSwiftServiceImplementation"
     
     func provideStatefulPlayerWithFeatureIdentifier(_ identifier: NSString) -> StatefulPlayerImplementation {
-        statefulPlayer = orig.provideStatefulPlayerWithFeatureIdentifier(identifier)
-        if !didDumpStatefulPlayer {
+        let player = orig.provideStatefulPlayerWithFeatureIdentifier(identifier)
+        statefulPlayer = player
+        let shouldDump: Bool = {
+            nowPlayingRefLock.lock(); defer { nowPlayingRefLock.unlock() }
+            if didDumpStatefulPlayer { return false }
             didDumpStatefulPlayer = true
-            karaokeDumpClassMethods("statefulPlayer", of: statefulPlayer as AnyObject)
+            return true
+        }()
+        if shouldDump {
+            karaokeDumpClassMethods("statefulPlayer", of: player as AnyObject)
         }
-        return statefulPlayer!
+        return player
     }
 }
 
